@@ -27,7 +27,8 @@ import android.widget.Toast;
 
 public class MainActivity extends Activity {
 
-    private Switch swReceiver, swAutoBoot;
+    private Switch swReceiver, swAutoBoot, swAutoMute;
+    private Button btnDisconnect;
     private TextView tvStatusPill, tvBtInfo, tvConnectedDev;
     private AudioVisualizerView visualizerView;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -58,6 +59,7 @@ public class MainActivity extends Activity {
             registered = true;
         }
         refreshStatusAsync();
+        AudioPriorityService.syncState(this);
         if (A2dpSinkController.isSavedEnabled(this)) {
             A2dpSinkController.connectBondedSinkAsync(this, null);
         }
@@ -79,6 +81,7 @@ public class MainActivity extends Activity {
         super.onConfigurationChanged(newConfig);
         buildUi();
         refreshStatusAsync();
+        AudioPriorityService.syncState(this);
         if (A2dpSinkController.isSavedEnabled(this)) {
             A2dpSinkController.connectBondedSinkAsync(this, null);
         }
@@ -201,6 +204,24 @@ public class MainActivity extends Activity {
         bootRow.addView(swAutoBoot);
         mainCard.addView(bootRow, brLp);
 
+        LinearLayout muteRow = new LinearLayout(this);
+        muteRow.setOrientation(LinearLayout.HORIZONTAL);
+        muteRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mrLp.topMargin = dp(10);
+
+        TextView muteLbl = new TextView(this);
+        muteLbl.setText("Auto-Mute BT saat audio lokal aktif (Zoom/Media)");
+        muteLbl.setTextColor(Color.parseColor("#E2E8F0"));
+        muteLbl.setTextSize(13);
+        muteRow.addView(muteLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        swAutoMute = new Switch(this);
+        swAutoMute.setChecked(A2dpSinkController.isAutoMuteLocal(this));
+        swAutoMute.setOnCheckedChangeListener((b, c) -> A2dpSinkController.setAutoMuteLocal(this, c));
+        muteRow.addView(swAutoMute);
+        mainCard.addView(muteRow, mrLp);
+
         // RIGHT CARD: Live FFT Visualizer + Pairing Actions
         LinearLayout rightCard = new LinearLayout(this);
         rightCard.setOrientation(LinearLayout.VERTICAL);
@@ -219,6 +240,23 @@ public class MainActivity extends Activity {
         vLp.topMargin = dp(10);
         vLp.bottomMargin = dp(14);
         rightCard.addView(visualizerView, vLp);
+
+        btnDisconnect = new Button(this);
+        btnDisconnect.setText("Putuskan Perangkat (Ganti Device)");
+        btnDisconnect.setAllCaps(false);
+        btnDisconnect.setTextColor(Color.WHITE);
+        btnDisconnect.setBackground(cardBg(Color.parseColor("#DC2626"), 10));
+        btnDisconnect.setOnClickListener(v -> {
+            btnDisconnect.setEnabled(false);
+            btnDisconnect.setText("Memutuskan...");
+            A2dpSinkController.disconnectAllSinkAsync(this, () -> ui.post(() -> {
+                Toast.makeText(this, "Perangkat diputus. Silakan hubungkan perangkat lain!", Toast.LENGTH_SHORT).show();
+                refreshStatusAsync();
+            }));
+        });
+        LinearLayout.LayoutParams dcLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        dcLp.bottomMargin = dp(8);
+        rightCard.addView(btnDisconnect, dcLp);
 
         Button btnDiscoverable = new Button(this);
         btnDiscoverable.setText("Buat Tablet Terlihat (Pairing 300 dtk)");
@@ -272,6 +310,7 @@ public class MainActivity extends Activity {
             boolean active = A2dpSinkController.isSinkActiveInSystem();
             boolean conn = A2dpSinkController.isConnected(this);
             boolean play = A2dpSinkController.isPlaying(this);
+            boolean muted = A2dpSinkController.isMutedByLocal(this);
             String dev = A2dpSinkController.getConnectedDeviceName(this);
             BluetoothAdapter ba = BluetoothAdapter.getDefaultAdapter();
             String localName = (ba != null && ba.getName() != null) ? ba.getName() : "Galaxy Tab A";
@@ -282,7 +321,11 @@ public class MainActivity extends Activity {
                 swReceiver.setChecked(active);
                 updatingSwitch = false;
 
-                if (active && play) {
+                if (active && conn && muted) {
+                    tvStatusPill.setText("DIBISUKAN SEMENTARA — Audio Lokal Aktif");
+                    tvStatusPill.setBackground(cardBg(Color.parseColor("#F59E0B"), 20));
+                    tvStatusPill.setTextColor(Color.parseColor("#0B1220"));
+                } else if (active && play) {
                     tvStatusPill.setText("MEMUTAR AUDIO" + (!dev.isEmpty() ? (" • " + dev) : ""));
                     tvStatusPill.setBackground(cardBg(Color.parseColor("#10B981"), 20));
                     tvStatusPill.setTextColor(Color.parseColor("#0B1220"));
@@ -298,6 +341,20 @@ public class MainActivity extends Activity {
                     tvStatusPill.setText("MATI (Mode Normal)");
                     tvStatusPill.setBackground(cardBg(Color.parseColor("#334155"), 20));
                     tvStatusPill.setTextColor(Color.WHITE);
+                }
+
+                if (btnDisconnect != null) {
+                    if (active && conn) {
+                        btnDisconnect.setEnabled(true);
+                        btnDisconnect.setText("Putuskan" + (!dev.isEmpty() ? (" (" + dev + ")") : " Perangkat"));
+                        btnDisconnect.setBackground(cardBg(Color.parseColor("#DC2626"), 10));
+                        btnDisconnect.setTextColor(Color.WHITE);
+                    } else {
+                        btnDisconnect.setEnabled(false);
+                        btnDisconnect.setText("Tidak Ada Perangkat Terhubung");
+                        btnDisconnect.setBackground(cardBg(Color.parseColor("#1E293B"), 10));
+                        btnDisconnect.setTextColor(Color.parseColor("#64748B"));
+                    }
                 }
 
                 tvBtInfo.setText("Nama Bluetooth Tablet: " + localName + "  (" + (btOn ? "BT ON" : "BT OFF") + ")");

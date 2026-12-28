@@ -28,6 +28,8 @@ public final class A2dpSinkController {
     public static final String PREFS = "btaudiorx_prefs";
     public static final String KEY_ENABLED = "sink_enabled";
     public static final String KEY_AUTO_BOOT = "auto_boot";
+    public static final String KEY_AUTO_MUTE_LOCAL = "auto_mute_local";
+    public static final String KEY_MUTED_BY_LOCAL = "muted_by_local";
     public static final String KEY_CONNECTED = "sink_connected";
     public static final String KEY_PLAYING = "sink_playing";
     public static final String KEY_DEVICE_NAME = "sink_device_name";
@@ -80,6 +82,25 @@ public final class A2dpSinkController {
 
     public static void setAutoBoot(Context ctx, boolean auto) {
         prefs(ctx).edit().putBoolean(KEY_AUTO_BOOT, auto).apply();
+    }
+
+    public static boolean isAutoMuteLocal(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_AUTO_MUTE_LOCAL, true);
+    }
+
+    public static void setAutoMuteLocal(Context ctx, boolean autoMute) {
+        prefs(ctx).edit().putBoolean(KEY_AUTO_MUTE_LOCAL, autoMute).apply();
+        AudioPriorityService.syncState(ctx);
+        broadcastChange(ctx);
+    }
+
+    public static boolean isMutedByLocal(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_MUTED_BY_LOCAL, false);
+    }
+
+    public static void setMutedByLocal(Context ctx, boolean muted) {
+        prefs(ctx).edit().putBoolean(KEY_MUTED_BY_LOCAL, muted).apply();
+        broadcastChange(ctx);
     }
 
     public static boolean isSavedEnabled(Context ctx) {
@@ -236,11 +257,11 @@ public final class A2dpSinkController {
         });
     }
 
-    private static void invokeClearSuspend(BluetoothProfile proxy) {
+    private static void invokeSetSuspend(BluetoothProfile proxy, boolean suspend) {
         try {
             Method m = proxy.getClass().getMethod("processSetSuspend", boolean.class);
-            m.invoke(proxy, false);
-            Log.i("BtAudioRx", "A2dpSink.processSetSuspend(false) via proxy OK");
+            m.invoke(proxy, suspend);
+            Log.i("BtAudioRx", "A2dpSink.processSetSuspend(" + suspend + ") via proxy OK");
             return;
         } catch (Throwable ignored) {}
         try {
@@ -249,11 +270,33 @@ public final class A2dpSinkController {
             Object svc = f.get(proxy);
             if (svc != null) {
                 Method m = svc.getClass().getMethod("processSetSuspend", boolean.class);
-                m.invoke(svc, false);
-                Log.i("BtAudioRx", "A2dpSink.processSetSuspend(false) via mService OK");
+                m.invoke(svc, suspend);
+                Log.i("BtAudioRx", "A2dpSink.processSetSuspend(" + suspend + ") via mService OK");
             }
         } catch (Throwable e) {
-            Log.w("BtAudioRx", "processSetSuspend(false) failed: " + e);
+            Log.w("BtAudioRx", "processSetSuspend(" + suspend + ") failed: " + e);
+        }
+    }
+
+    public static void setSuspendedAsync(final Context ctx, final boolean suspend) {
+        final Context app = ctx.getApplicationContext();
+        final BluetoothAdapter ba = BluetoothAdapter.getDefaultAdapter();
+        if (ba == null || !ba.isEnabled()) return;
+        try {
+            ba.getProfileProxy(app, new BluetoothProfile.ServiceListener() {
+                @Override
+                public void onServiceConnected(int profile, BluetoothProfile proxy) {
+                    try {
+                        invokeSetSuspend(proxy, suspend);
+                    } finally {
+                        try { ba.closeProfileProxy(profile, proxy); } catch (Throwable ignored) {}
+                    }
+                }
+                @Override
+                public void onServiceDisconnected(int profile) {}
+            }, 11);
+        } catch (Throwable e) {
+            Log.w("BtAudioRx", "setSuspendedAsync failed: " + e);
         }
     }
 
@@ -264,24 +307,45 @@ public final class A2dpSinkController {
      * and creates the AudioPatch to headphone/speaker immediately!
      */
     public static void ensureAudioRoutingAsync(final Context ctx) {
+        if (isMutedByLocal(ctx)) return;
+        setSuspendedAsync(ctx, false);
+    }
+
+    public static void disconnectAllSinkAsync(final Context ctx, final Runnable onDone) {
         final Context app = ctx.getApplicationContext();
         final BluetoothAdapter ba = BluetoothAdapter.getDefaultAdapter();
-        if (ba == null || !ba.isEnabled()) return;
+        if (ba == null || !ba.isEnabled()) {
+            updateConnectionState(app, false, "");
+            if (onDone != null) onDone.run();
+            return;
+        }
         try {
             ba.getProfileProxy(app, new BluetoothProfile.ServiceListener() {
                 @Override
                 public void onServiceConnected(int profile, BluetoothProfile proxy) {
                     try {
-                        invokeClearSuspend(proxy);
+                        Method mDisconnect = proxy.getClass().getMethod("disconnect", BluetoothDevice.class);
+                        java.util.List<BluetoothDevice> connected = proxy.getConnectedDevices();
+                        if (connected != null) {
+                            for (BluetoothDevice dev : connected) {
+                                Object ok = mDisconnect.invoke(proxy, dev);
+                                Log.i("BtAudioRx", "A2dpSink.disconnect(" + dev.getName() + ") => " + ok);
+                            }
+                        }
+                    } catch (Throwable e) {
+                        Log.w("BtAudioRx", "A2dpSink.disconnect failed: " + e);
                     } finally {
                         try { ba.closeProfileProxy(profile, proxy); } catch (Throwable ignored) {}
+                        updateConnectionState(app, false, "");
+                        if (onDone != null) onDone.run();
                     }
                 }
                 @Override
                 public void onServiceDisconnected(int profile) {}
             }, 11);
         } catch (Throwable e) {
-            Log.w("BtAudioRx", "ensureAudioRoutingAsync failed: " + e);
+            Log.w("BtAudioRx", "disconnectAllSinkAsync failed: " + e);
+            if (onDone != null) onDone.run();
         }
     }
 
@@ -295,7 +359,9 @@ public final class A2dpSinkController {
                 @Override
                 public void onServiceConnected(int profile, BluetoothProfile proxy) {
                     try {
-                        invokeClearSuspend(proxy);
+                        if (!isMutedByLocal(app)) {
+                            invokeSetSuspend(proxy, false);
+                        }
                         Method mConnect = proxy.getClass().getMethod("connect", BluetoothDevice.class);
                         Method mIsConnected = BluetoothDevice.class.getMethod("isConnected");
                         Set<BluetoothDevice> bonded = ba.getBondedDevices();
@@ -333,6 +399,7 @@ public final class A2dpSinkController {
             ed.putString(KEY_DEVICE_NAME, "");
         }
         ed.apply();
+        AudioPriorityService.syncState(ctx);
         exportStateAsync(ctx);
         broadcastChange(ctx);
     }
@@ -342,6 +409,7 @@ public final class A2dpSinkController {
         if (playing) ed.putBoolean(KEY_CONNECTED, true);
         if (deviceName != null && !deviceName.isEmpty()) ed.putString(KEY_DEVICE_NAME, deviceName);
         ed.apply();
+        AudioPriorityService.syncState(ctx);
         exportStateAsync(ctx);
         broadcastChange(ctx);
     }
