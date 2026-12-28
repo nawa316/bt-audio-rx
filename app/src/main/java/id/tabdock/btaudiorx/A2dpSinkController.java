@@ -236,6 +236,55 @@ public final class A2dpSinkController {
         });
     }
 
+    private static void invokeClearSuspend(BluetoothProfile proxy) {
+        try {
+            Method m = proxy.getClass().getMethod("processSetSuspend", boolean.class);
+            m.invoke(proxy, false);
+            Log.i("BtAudioRx", "A2dpSink.processSetSuspend(false) via proxy OK");
+            return;
+        } catch (Throwable ignored) {}
+        try {
+            java.lang.reflect.Field f = proxy.getClass().getDeclaredField("mService");
+            f.setAccessible(true);
+            Object svc = f.get(proxy);
+            if (svc != null) {
+                Method m = svc.getClass().getMethod("processSetSuspend", boolean.class);
+                m.invoke(svc, false);
+                Log.i("BtAudioRx", "A2dpSink.processSetSuspend(false) via mService OK");
+            }
+        } catch (Throwable e) {
+            Log.w("BtAudioRx", "processSetSuspend(false) failed: " + e);
+        }
+    }
+
+    /**
+     * Samsung TouchWiz A2dpSinkStateMachine leaves mA2dpRoutingFromApp=false when an Android
+     * phone connects in REMOTE_SUSPEND (mAudioState=1) instead of STOPPED (0).
+     * Calling processSetSuspend(false) triggers handler msg 10 -> sets mA2dpRoutingFromApp=true
+     * and creates the AudioPatch to headphone/speaker immediately!
+     */
+    public static void ensureAudioRoutingAsync(final Context ctx) {
+        final Context app = ctx.getApplicationContext();
+        final BluetoothAdapter ba = BluetoothAdapter.getDefaultAdapter();
+        if (ba == null || !ba.isEnabled()) return;
+        try {
+            ba.getProfileProxy(app, new BluetoothProfile.ServiceListener() {
+                @Override
+                public void onServiceConnected(int profile, BluetoothProfile proxy) {
+                    try {
+                        invokeClearSuspend(proxy);
+                    } finally {
+                        try { ba.closeProfileProxy(profile, proxy); } catch (Throwable ignored) {}
+                    }
+                }
+                @Override
+                public void onServiceDisconnected(int profile) {}
+            }, 11);
+        } catch (Throwable e) {
+            Log.w("BtAudioRx", "ensureAudioRoutingAsync failed: " + e);
+        }
+    }
+
     public static void connectBondedSinkAsync(final Context ctx, final String targetAddress) {
         final Context app = ctx.getApplicationContext();
         final BluetoothAdapter ba = BluetoothAdapter.getDefaultAdapter();
@@ -246,6 +295,7 @@ public final class A2dpSinkController {
                 @Override
                 public void onServiceConnected(int profile, BluetoothProfile proxy) {
                     try {
+                        invokeClearSuspend(proxy);
                         Method mConnect = proxy.getClass().getMethod("connect", BluetoothDevice.class);
                         Method mIsConnected = BluetoothDevice.class.getMethod("isConnected");
                         Set<BluetoothDevice> bonded = ba.getBondedDevices();

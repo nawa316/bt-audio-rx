@@ -22,12 +22,20 @@ public class BootReceiver extends BroadcastReceiver {
             int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED);
             BluetoothDevice dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
             String name = dev != null ? dev.getName() : "";
-            A2dpSinkController.updateConnectionState(context, state == BluetoothProfile.STATE_CONNECTED, name);
+            boolean connected = (state == BluetoothProfile.STATE_CONNECTED);
+            A2dpSinkController.updateConnectionState(context, connected, name);
+            if (connected) {
+                A2dpSinkController.ensureAudioRoutingAsync(context);
+            }
         } else if (A2dpSinkController.ACTION_A2DP_SINK_PLAY.equals(act)) {
             int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, 11);
             BluetoothDevice dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
             String name = dev != null ? dev.getName() : "";
-            A2dpSinkController.updatePlayingState(context, state == STATE_PLAYING, name);
+            boolean playing = (state == STATE_PLAYING);
+            A2dpSinkController.updatePlayingState(context, playing, name);
+            if (playing) {
+                A2dpSinkController.ensureAudioRoutingAsync(context);
+            }
         }
     }
 }
