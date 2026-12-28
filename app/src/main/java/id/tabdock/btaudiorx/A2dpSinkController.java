@@ -1,16 +1,21 @@
 package id.tabdock.btaudiorx;
 
 import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothProfile;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.File;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.lang.reflect.Method;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -32,6 +37,18 @@ public final class A2dpSinkController {
     public static final String ACTION_A2DP_SINK_PLAY = "android.bluetooth.a2dp-sink.profile.action.PLAYING_STATE_CHANGED";
     public static final String SHARED_STATE_PATH = "/data/local/tmp/btaudiorx_state.json";
 
+    // Bit 2 (1<<2 = 4) disables A2dpService (Source) in Config.isProfileDisabled()
+    private static final String CMD_ENABLE_SINK_SETTINGS =
+            "settings put global bluetooth_disabled_profiles 4; "
+            + "settings put secure bt_svcst_com.android.bluetooth.a2dpsink.A2dpSinkService 1; "
+            + "settings put secure bt_svcst_com.android.bluetooth.a2dp.A2dpService 0";
+    private static final String CMD_REASSERT_SINK_SVCST =
+            "settings put secure bt_svcst_com.android.bluetooth.a2dpsink.A2dpSinkService 1; "
+            + "settings put secure bt_svcst_com.android.bluetooth.a2dp.A2dpService 0";
+    private static final String CMD_DISABLE_SINK_SETTINGS =
+            "settings put global bluetooth_disabled_profiles 0; "
+            + "settings put secure bt_svcst_com.android.bluetooth.a2dpsink.A2dpSinkService 0; "
+            + "settings put secure bt_svcst_com.android.bluetooth.a2dp.A2dpService 1";
     private static final String CMD_START_SINK =
             "am startservice -n com.android.bluetooth/.a2dpsink.A2dpSinkService "
             + "--es action com.android.bluetooth.btservice.action.STATE_CHANGED "
@@ -149,24 +166,61 @@ public final class A2dpSinkController {
         void onDone(boolean active);
     }
 
+    private static void ensureBluetoothOn(BluetoothAdapter ba) {
+        if (ba == null) return;
+        try {
+            if (ba.getState() != BluetoothAdapter.STATE_ON) {
+                ba.enable();
+                for (int i = 0; i < 30 && ba.getState() != BluetoothAdapter.STATE_ON; i++) {
+                    Thread.sleep(200);
+                }
+                Thread.sleep(600);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void cycleBluetooth(BluetoothAdapter ba, boolean enableSink) {
+        if (ba == null) return;
+        try {
+            if (ba.getState() != BluetoothAdapter.STATE_OFF) {
+                ba.disable();
+                for (int i = 0; i < 35 && ba.getState() != BluetoothAdapter.STATE_OFF; i++) {
+                    Thread.sleep(200);
+                }
+                Thread.sleep(500);
+            }
+            ba.enable();
+            for (int i = 0; i < 35 && ba.getState() != BluetoothAdapter.STATE_ON; i++) {
+                if (enableSink && i < 6) {
+                    runSu(CMD_REASSERT_SINK_SVCST);
+                }
+                Thread.sleep(200);
+            }
+            Thread.sleep(600);
+        } catch (Throwable ignored) {}
+    }
+
     public static void setReceiverEnabledAsync(final Context ctx, final boolean enable, final Callback cb) {
         final Context app = ctx.getApplicationContext();
         EXEC.execute(() -> {
+            BluetoothAdapter ba = BluetoothAdapter.getDefaultAdapter();
             if (enable) {
-                BluetoothAdapter ba = BluetoothAdapter.getDefaultAdapter();
-                if (ba != null && !ba.isEnabled()) {
-                    try { ba.enable(); } catch (Throwable ignored) {}
-                    try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                ensureBluetoothOn(ba);
+                if (!isSinkActiveInSystem()) {
+                    runSu(CMD_ENABLE_SINK_SETTINGS);
+                    cycleBluetooth(ba, true);
+                    if (!isSinkActiveInSystem()) {
+                        runSu(CMD_ENABLE_SINK_SETTINGS + "; " + CMD_START_SINK);
+                        try { Thread.sleep(600); } catch (InterruptedException ignored) {}
+                    }
                 }
-                runSu(CMD_START_SINK);
-                try { Thread.sleep(400); } catch (InterruptedException ignored) {}
                 boolean active = isSinkActiveInSystem();
                 prefs(app).edit().putBoolean(KEY_ENABLED, active).apply();
                 exportStateSync(app);
                 broadcastChange(app);
                 if (cb != null) cb.onDone(active);
             } else {
-                runSu(CMD_STOP_SINK);
+                runSu(CMD_DISABLE_SINK_SETTINGS + "; " + CMD_STOP_SINK);
                 try { Thread.sleep(300); } catch (InterruptedException ignored) {}
                 boolean active = isSinkActiveInSystem();
                 prefs(app).edit()
@@ -180,6 +234,44 @@ public final class A2dpSinkController {
                 if (cb != null) cb.onDone(active);
             }
         });
+    }
+
+    public static void connectBondedSinkAsync(final Context ctx, final String targetAddress) {
+        final Context app = ctx.getApplicationContext();
+        final BluetoothAdapter ba = BluetoothAdapter.getDefaultAdapter();
+        if (ba == null || !ba.isEnabled()) return;
+        try {
+            // BluetoothProfile.A2DP_SINK = 11
+            ba.getProfileProxy(app, new BluetoothProfile.ServiceListener() {
+                @Override
+                public void onServiceConnected(int profile, BluetoothProfile proxy) {
+                    try {
+                        Method mConnect = proxy.getClass().getMethod("connect", BluetoothDevice.class);
+                        Method mIsConnected = BluetoothDevice.class.getMethod("isConnected");
+                        Set<BluetoothDevice> bonded = ba.getBondedDevices();
+                        if (bonded != null) {
+                            for (BluetoothDevice dev : bonded) {
+                                boolean match = targetAddress != null && !targetAddress.isEmpty()
+                                        ? targetAddress.equalsIgnoreCase(dev.getAddress())
+                                        : Boolean.TRUE.equals(mIsConnected.invoke(dev));
+                                if (match) {
+                                    Object ok = mConnect.invoke(proxy, dev);
+                                    Log.i("BtAudioRx", "A2dpSink.connect(" + dev.getName() + " / " + dev.getAddress() + ") => " + ok);
+                                }
+                            }
+                        }
+                    } catch (Throwable e) {
+                        Log.w("BtAudioRx", "A2dpSink.connect failed: " + e);
+                    } finally {
+                        try { ba.closeProfileProxy(profile, proxy); } catch (Throwable ignored) {}
+                    }
+                }
+                @Override
+                public void onServiceDisconnected(int profile) {}
+            }, 11);
+        } catch (Throwable e) {
+            Log.w("BtAudioRx", "getProfileProxy(A2DP_SINK) failed: " + e);
+        }
     }
 
     public static void updateConnectionState(Context ctx, boolean connected, String deviceName) {

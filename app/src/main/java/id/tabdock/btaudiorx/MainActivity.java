@@ -58,6 +58,9 @@ public class MainActivity extends Activity {
             registered = true;
         }
         refreshStatusAsync();
+        if (A2dpSinkController.isSavedEnabled(this)) {
+            A2dpSinkController.connectBondedSinkAsync(this, null);
+        }
         if (visualizerView != null) visualizerView.startCapture();
     }
 
@@ -76,6 +79,9 @@ public class MainActivity extends Activity {
         super.onConfigurationChanged(newConfig);
         buildUi();
         refreshStatusAsync();
+        if (A2dpSinkController.isSavedEnabled(this)) {
+            A2dpSinkController.connectBondedSinkAsync(this, null);
+        }
         if (visualizerView != null) visualizerView.startCapture();
     }
 
